@@ -71,6 +71,7 @@ fun EvolveApp(vm: EvolveViewModel = viewModel()) {
             composable("memory") { MemoryScreen(vm) }
             composable("workspace") { WorkspaceScreen(vm) }
             composable("evolution") { EvolutionScreen(vm) }
+            composable("model") { ModelScreen(vm) }
         }
     }
 }

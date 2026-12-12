@@ -7,7 +7,7 @@ import kotlinx.coroutines.flow.Flow
 @Entity(tableName = "chat_messages")
 data class ChatMessage(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
-    val role: String, // "user" or "system"
+    val role: String, // "user", "assistant" (model output) or "system" (app notices)
     val text: String,
     val ts: Long = System.currentTimeMillis()
 )
@@ -33,6 +33,8 @@ data class Proposal(
 interface EvolveDao {
     @Query("SELECT * FROM chat_messages ORDER BY id") fun messages(): Flow<List<ChatMessage>>
     @Insert suspend fun insertMessage(m: ChatMessage)
+    @Query("SELECT * FROM chat_messages WHERE role IN ('user','assistant') ORDER BY id DESC LIMIT :n")
+    suspend fun recentChat(n: Int): List<ChatMessage>
     @Query("DELETE FROM chat_messages") suspend fun clearChat()
 
     @Query("SELECT * FROM notes ORDER BY updated DESC") fun notes(): Flow<List<Note>>

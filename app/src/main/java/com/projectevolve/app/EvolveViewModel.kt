@@ -3,8 +3,12 @@ package com.projectevolve.app
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.projectevolve.app.ai.*
 import com.projectevolve.app.data.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -19,14 +23,87 @@ class EvolveViewModel(app: Application) : AndroidViewModel(app) {
     val notes = dao.notes().state()
     val proposals = dao.proposals().state()
 
-    // Chat: no model is connected, so the reply is an honest status message.
-    fun send(text: String) = viewModelScope.launch {
-        dao.insertMessage(ChatMessage(role = "user", text = text))
-        dao.insertMessage(
-            ChatMessage(role = "system", text = "No AI model is connected yet. Local model support is planned for v0.3.0. Your message was saved.")
-        )
+    // ---------- Local AI ----------
+    val ai = LocalAiController(app, viewModelScope)
+
+    /** null = idle; otherwise the reply text streamed so far ("" = started). */
+    private val _streaming = MutableStateFlow<String?>(null)
+    val streaming: StateFlow<String?> = _streaming
+    private var genJob: Job? = null
+
+    fun send(text: String) {
+        if (_streaming.value != null) return
+        _streaming.value = ""
+        genJob = viewModelScope.launch {
+            dao.insertMessage(ChatMessage(role = "user", text = text))
+            if (ai.engineState.value !is EngineState.Loaded) {
+                dao.insertMessage(
+                    ChatMessage(role = "system", text = "No model is loaded, so no reply was generated. Open Local model from Home to import and load a GGUF file.")
+                )
+                _streaming.value = null
+            } else {
+                generateReply()
+            }
+        }
     }
+
+    fun stopGeneration() {
+        ai.engine.cancelGeneration()
+        genJob?.cancel()
+    }
+
+    private suspend fun generateReply() {
+        val s = ai.settings.value
+        val params = GenerationParams(maxNewTokens = s.maxNewTokens, temperature = s.temperature)
+        val history = dao.recentChat(HISTORY_LIMIT).reversed()
+        var turns = listOf(ChatTurn("system", SYSTEM_PROMPT)) +
+            history.map { ChatTurn(if (it.role == "user") "user" else "assistant", ReplyMarker.forHistory(it.text)) }
+        val out = StringBuilder()
+        var failure: String? = null
+        var interruptedNote: String? = null
+        var completed = false
+        try {
+            while (true) {
+                try {
+                    ai.engine.generate(turns, params).collect {
+                        out.append(it)
+                        _streaming.value = out.toString()
+                    }
+                    completed = true
+                    break
+                } catch (e: PromptTooLongException) {
+                    // Drop the oldest exchange and retry; give up if only the latest message is left.
+                    val rest = turns.drop(1)
+                    if (rest.size <= 1) {
+                        failure = "That message is too long for the current context length. Raise it in Local model settings or shorten it."
+                        break
+                    }
+                    turns = listOf(turns.first()) + rest.drop(if (rest.size > 2) 2 else 1)
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e  // user pressed Stop; any partial text is saved in finally, marked as interrupted
+        } catch (e: GenerationInterruptedException) {
+            interruptedNote = e.message  // unload / delete / replace cut the reply short
+        } catch (e: Exception) {
+            failure = e.message ?: "Generation failed."
+        } finally {
+            withContext(NonCancellable) {
+                // A reply that did not finish is never stored as if it were complete.
+                ReplyMarker.forStorage(out.toString(), completed)?.let { dao.insertMessage(ChatMessage(role = "assistant", text = it)) }
+                interruptedNote?.let { dao.insertMessage(ChatMessage(role = "system", text = it)) }
+                failure?.let { dao.insertMessage(ChatMessage(role = "system", text = "Generation failed: $it")) }
+                _streaming.value = null
+            }
+        }
+    }
+
     fun clearChat() = viewModelScope.launch { dao.clearChat() }
+
+    override fun onCleared() {
+        ai.shutdown()
+        super.onCleared()
+    }
 
     // Memory
     fun saveNote(n: Note) = viewModelScope.launch { dao.upsertNote(n.copy(updated = System.currentTimeMillis())) }
@@ -79,5 +156,10 @@ class EvolveViewModel(app: Application) : AndroidViewModel(app) {
         val n = safe(name)
         if (n.isBlank() || !File(root, n).delete()) _error.value = "Could not delete \"$name\"."
         refreshFiles()
+    }
+
+    private companion object {
+        const val HISTORY_LIMIT = 20
+        const val SYSTEM_PROMPT = "You are a helpful assistant running locally on the user's phone. Keep answers concise."
     }
 }
